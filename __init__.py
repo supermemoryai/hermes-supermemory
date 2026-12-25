@@ -258,6 +258,14 @@ def _as_dict(value: Any) -> dict:
     return value.to_dict() if hasattr(value, "to_dict") else dict(value or {})
 
 
+_NOT_FOUND_RE = re.compile(r"not\s*found", re.IGNORECASE)
+
+
+def _is_not_found(error: str) -> bool:
+    """True when a namespace reported the id as missing: the only case safe to retry in the other namespace."""
+    return bool(_NOT_FOUND_RE.search(str(error or "")))
+
+
 def _result_fields(item: dict) -> dict:
     """A v5 search result (memory or document chunk) as the plain dict the formatters use."""
     metadata = item.get("metadata") or {}
@@ -393,6 +401,14 @@ class _SupermemoryClient:
         if errors or memory_id not in {m.get("id") for m in result.get("matches") or []}:
             return errors[0] if errors else "memory not found"
         return ""
+
+    # documents.delete answers 200 with a count, so a missing id must be read from the body; returns the error or "".
+    def forget_document(self, document_id: str, *, namespace: Optional[str] = None) -> str:
+        result = _as_dict(self._client.documents.delete(namespace or self._namespace, ids=[document_id]))
+        if int(result.get("count") or 0) > 0:
+            return ""
+        errors = [e.get("error") or "not deleted" for e in result.get("errors") or [] if e.get("id") == document_id]
+        return errors[0] if errors else "document not found"
 
     def forget_by_query(self, query: str, *, namespace: Optional[str] = None) -> dict:
         results = self.search_memories(query, limit=5, namespace=namespace, search_mode="memories")
@@ -1000,9 +1016,14 @@ class SupermemoryMemoryProvider(MemoryProvider):
         namespace = self._tool_namespace(args)  # not echoed in the response
         if not memory_id:
             return self._client.forget_by_query(query, namespace=self._tool_target(namespace))
-        if error := self._client.forget_memory(memory_id, namespace=self._tool_target(namespace)):
-            return tool_error(f"Forget failed: {error}")
-        return {"forgotten": True, "id": memory_id}
+        target = self._tool_target(namespace)
+        error = self._client.forget_memory(memory_id, namespace=target)
+        if not error:
+            return {"forgotten": True, "id": memory_id}
+        # store returns a document id (add() creates a document), so an id that is no memory can still be a document.
+        if _is_not_found(error) and not self._client.forget_document(memory_id, namespace=target):
+            return {"forgotten": True, "id": memory_id, "namespace": "document"}
+        return tool_error(f"Forget failed: {error}")
 
     def _tool_profile(self, args: dict) -> dict:
         namespace = self._tool_namespace(args)
