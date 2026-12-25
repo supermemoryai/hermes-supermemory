@@ -288,6 +288,24 @@ def test_tools_and_kebab_aliases(api, tmp_path):
     assert missing == {"error": "Forget failed: Memory not found"}
 
 
+def test_forget_falls_back_to_the_document_namespace(api, tmp_path):
+    provider = make_provider(tmp_path)
+    saved = json.loads(provider.handle_tool_call("supermemory-save", {"content": "The shop is closed on Sundays."}))
+    doc_id = saved["id"]
+    assert doc_id and doc_id in api.docs and doc_id not in {r["id"] for r in api.results}
+
+    # store hands back a document id, so the memory namespace reports it as missing and the document one deletes it
+    assert json.loads(provider.handle_tool_call("supermemory_forget", {"id": doc_id})) == {
+        "forgotten": True, "id": doc_id, "namespace": "document"}
+    assert api.requests[-2]["path"].endswith("/memories") and api.requests[-1]["path"].endswith("/document")
+    assert doc_id not in api.docs
+
+    # an id that exists in neither namespace still fails, and a non-missing memory error never deletes a document
+    assert json.loads(provider.handle_tool_call("supermemory_forget", {"id": "gone"})) == {"error": "Forget failed: Memory not found"}
+    assert sm._is_not_found("Memory not found") and sm._is_not_found("memory not found")
+    assert not sm._is_not_found("not eligible")
+
+
 def test_read_document_pages_and_encodes_ids(api, tmp_path):
     provider = make_provider(tmp_path)
     api.docs["d1"] = {"id": "d1", "content": "x" * 9000, "date": "2026-02-01"}
